@@ -1,28 +1,36 @@
 # Framework
-from ETS2LA.Events import events
-from ETS2LA.Plugin import ETS2LAPlugin, PluginDescription, Author
-from ETS2LA.Utils.translator import _
-import ETS2LA.Handlers.sounds as sounds
-
-# Local imports
-from Plugins.AdaptiveCruiseControl.controls import enable_disable, increment, decrement
-from Plugins.AdaptiveCruiseControl.speed import get_maximum_speed_for_points
-from Plugins.AdaptiveCruiseControl.settings import SettingsMenu, settings
-
-# ETS2LA imports
-from Plugins.AR.classes import Coordinate, Polygon, Fade, Color, Text, Point, Rectangle
-from Plugins.Map.classes import Position, Prefab
-from Modules.Semaphores.classes import TrafficLight, Gate
-from ETS2LA.Utils.Values.numbers import SmoothedValue
-from ETS2LA.Utils.Values.graphing import PIDGraph
-from Modules.Traffic.classes import Vehicle
-
-# Python imports
-from typing import cast
-import traceback
 import logging
 import math
 import time
+import traceback
+
+# Python imports
+from collections import deque
+from typing import cast
+
+import ETS2LA.Handlers.sounds as sounds
+from ETS2LA.Events import events
+from ETS2LA.Plugin import Author, ETS2LAPlugin, PluginDescription
+from ETS2LA.Utils.translator import _
+from ETS2LA.Utils.Values.graphing import PIDGraph
+from ETS2LA.Utils.Values.numbers import SmoothedValue
+from Modules.Semaphores.classes import Gate, TrafficLight
+from Modules.Traffic.classes import Vehicle
+
+# Local imports
+from Plugins.AdaptiveCruiseControl.controls import (
+    decrement,
+    decrement_distance,
+    enable_disable,
+    increment,
+    increment_distance,
+)
+from Plugins.AdaptiveCruiseControl.settings import SettingsMenu, settings
+from Plugins.AdaptiveCruiseControl.speed import get_maximum_speed_for_points
+
+# ETS2LA imports
+from Plugins.AR.classes import Color, Coordinate, Fade, Point, Polygon, Rectangle, Text
+from Plugins.Map.classes import Position, Prefab
 
 
 class ACCVehicle(Vehicle):
@@ -87,7 +95,7 @@ class Plugin(ETS2LAPlugin):
         ),
         modules=["SDKController", "TruckSimAPI", "Traffic", "Semaphores"],
         tags=["Base", "Speed Control"],
-        fps_cap=15,
+        fps_cap=60,
     )
 
     author = Author(
@@ -96,7 +104,13 @@ class Plugin(ETS2LAPlugin):
         icon="https://avatars.githubusercontent.com/u/83072683?v=4",
     )
 
-    controls = [enable_disable, increment, decrement]
+    controls = [
+        enable_disable,
+        increment,
+        decrement,
+        increment_distance,
+        decrement_distance,
+    ]
 
     pages = [SettingsMenu]
 
@@ -107,7 +121,7 @@ class Plugin(ETS2LAPlugin):
     sign = 1  # 1 or -1
 
     speedlimit = 0  # m/s
-    acceleration = SmoothedValue("time", 0.2)  # m/s^2
+    acceleration = SmoothedValue("time", 0.0)  # m/s^2
     enabled = False
 
     api_data = None
@@ -119,33 +133,41 @@ class Plugin(ETS2LAPlugin):
     holding_down = False
     last_change = 0
 
+    # Caching of the last vehicle and semaphores since object detection
+    # runs at 15 fps while the PID loop does 60.
+    last_object_update = 0
+    vehicle_in_front = None
+    traffic_light_ahead = None
+    gate_ahead = None
+    stop_in = None
+
     # ACC Parameters
     overwrite_speed = 30  # km/h
     base_max_accel = 3.0  # m/s^2
-    base_comfort_decel = -2.0  # m/s^2
+    base_comfort_decel = -3.0  # m/s^2
     base_emergency_decel = -6.0  # m/s^2
     base_time_gap_seconds = 2.0  # seconds
 
-    # These get adjusted
+    # These get adjusted by the settings
     max_accel = 3.0
-    comfort_decel = -2.0
+    comfort_decel = -3.0
     emergency_decel = -6.0
     time_gap_seconds = 2.0
 
     # PID gains
     kp_accel = 0.30  # Proportional gain
-    ki_accel = 0.08  # Integral gain
-    kd_accel = 0.05  # Derivative gain
+    ki_accel = 0.24  # Integral gain
+    kd_accel = 0.01  # Derivative gain
 
     # PID state variables
     graph = PIDGraph(history=10)
-    accel_errors = []
+    accel_errors = deque(maxlen=1000)
     last_accel_error = 0.0  # For derivative term
     last_control_output = 0.0  # For smoothing changes
     last_time = time.time()
 
     # Control smoothing
-    output_smoothing_factor = 0.6  # Lower value = smoother but slower response
+    output_smoothing_factor = 0.99  # Lower value = smoother but slower response
     pid_sample_time = 0.05  # 50ms for PID cycle
 
     max_speed = SmoothedValue("time", 0.5)
@@ -159,12 +181,14 @@ class Plugin(ETS2LAPlugin):
 
     def imports(self):
         global Controller, np, screeninfo, json, cv2, os
-        from Modules.SDKController.main import SCSController as Controller
+        import json
+        import os
+
+        import cv2
         import numpy as np
         import screeninfo
-        import json
-        import cv2
-        import os
+
+        from Modules.SDKController.main import SCSController as Controller
 
     def add_ar_text(self, text):
         self.ar_data.append(
@@ -195,8 +219,8 @@ class Plugin(ETS2LAPlugin):
         if self.speed < self.speedlimit + 5 / 3.6:
             speed_limit_accel *= 0.75
 
-        if self.speed > self.speedlimit + 10 / 3.6:
-            speed_limit_accel *= 1.5
+        if self.speed > self.speedlimit + 20 / 3.6:
+            speed_limit_accel *= 3
 
         self.add_ar_text(f" - Filtered Accel: {speed_limit_accel:.2f} m/s²")
         return speed_limit_accel
@@ -233,6 +257,14 @@ class Plugin(ETS2LAPlugin):
 
         following_accel += 0.3 * in_front.acceleration
         following_accel = min(self.max_accel, following_accel)
+
+        # Now we weight the deceleration based on the vehicle in front speed.
+        # at 80kph the weight is 0.3, at 0kph the weight is 1.0, and it scales linearly in between.
+        # This is because at higher speeds the braking force is "higher" causing more oscillations
+        # and overshooting otherwise.
+        if following_accel != self.max_accel:
+            speed_weight = max(0.3, 1.0 - (in_front.speed * 3.6 / 80))
+            following_accel *= speed_weight
 
         self.add_ar_text(f" - Following Accel: {following_accel:.2f} m/s²")
 
@@ -361,10 +393,10 @@ class Plugin(ETS2LAPlugin):
                 self.kp_accel = 0.30
                 settings.pid_kp = self.kp_accel
             if self.ki_accel is None:
-                self.ki_accel = 0.08
+                self.ki_accel = 0.24
                 settings.pid_ki = self.ki_accel
             if self.kd_accel is None:
-                self.kd_accel = 0.05
+                self.kd_accel = 0.01
                 settings.pid_kd = self.kd_accel
 
             # Increase the derivative term if no cargo is loaded.
@@ -462,6 +494,28 @@ class Plugin(ETS2LAPlugin):
             self.last_change = 0
             return  # Callback for the lift up event
         self.holding_down = True
+
+    @events.on("increment_distance")
+    def on_increment_distance(self, event_object, state: bool):
+        if not state:
+            return  # Callback for the lift up event
+        settings.following_distance = min(4, settings.following_distance + 0.25)
+        self.notify(
+            _("Following distance increased to {distance:.1f} seconds").format(
+                distance=settings.following_distance
+            )
+        )
+
+    @events.on("decrement_distance")
+    def on_decrement_distance(self, event_object, state: bool):
+        if not state:
+            return  # Callback for the lift up event
+        settings.following_distance = max(0.5, settings.following_distance - 0.25)
+        self.notify(
+            _("Following distance decreased to {distance:.1f} seconds").format(
+                distance=settings.following_distance
+            )
+        )
 
     def get_distance_to_point(self, point1: list, point2: list) -> float:
         if len(point1) == 2 and len(point2) == 2:
@@ -569,23 +623,28 @@ class Plugin(ETS2LAPlugin):
             closest_point_distance = math.inf
             index = 0
             for point in points:
-                distance = self.get_distance_to_point(
-                    [x, y, z], [point[0], point[2], point[1]]
-                )
-                if distance < closest_point_distance:
-                    closest_point_distance = distance
-                else:
-                    # Make an intermediate point
-                    lastPoint = points[index - 1]
-                    intermediatePoint = [
-                        (lastPoint[0] + point[0]) / 2,
-                        (lastPoint[2] + point[1]) / 2,
-                        (lastPoint[1] + point[2]) / 2,
-                    ]
-                    distance = self.get_distance_to_point([x, y, z], intermediatePoint)
+                if len(point) >= 3:
+                    distance = self.get_distance_to_point(
+                        [x, y, z], [point[0], point[2], point[1]]
+                    )
                     if distance < closest_point_distance:
                         closest_point_distance = distance
-                    break
+                    else:
+                        if index > 0:
+                            # Make an intermediate point
+                            lastPoint = points[index - 1]
+                            if len(lastPoint) >= 3:
+                                intermediatePoint = [
+                                    (lastPoint[0] + point[0]) / 2,
+                                    (lastPoint[2] + point[1]) / 2,
+                                    (lastPoint[1] + point[2]) / 2,
+                                ]
+                                distance = self.get_distance_to_point(
+                                    [x, y, z], intermediatePoint
+                                )
+                                if distance < closest_point_distance:
+                                    closest_point_distance = distance
+                        break
                 index += 1
 
             if (
@@ -613,19 +672,26 @@ class Plugin(ETS2LAPlugin):
 
         if closest_vehicle is None:
             return None
-        
+
         front_left, front_right, back_right, back_left = closest_vehicle.get_corners(
-            correction_multiplier=-1 if closest_vehicle.is_trailer and not closest_vehicle.is_tmp else 1
+            correction_multiplier=-1
+            if closest_vehicle.is_trailer and not closest_vehicle.is_tmp
+            else 1
         )
-        
+        points = [front_left, front_right, back_right, back_left]
+
+        for trailer in closest_vehicle.trailers:
+            front_left, front_right, back_right, back_left = trailer.get_corners(
+                correction_multiplier=-1 if not trailer.is_tmp else 1
+            )
+            points.extend([front_left, front_right, back_right, back_left])
+
         closest_distance = 999
-        for point in [front_left, front_right, back_right, back_left]:
-            dist = self.get_distance_to_point(
-                [truck_x, truck_y], [point.x, point.z]
-            ) - 10  # 10m buffer
+        for point in points:
+            dist = self.get_distance_to_point([truck_x, truck_y], [point.x, point.z])
             if dist < closest_distance:
                 closest_distance = dist
- 
+
         time_to_vehicle = (
             closest_distance + (closest_vehicle.speed - self.speed)
         ) / self.speed
@@ -745,6 +811,71 @@ class Plugin(ETS2LAPlugin):
                 closest_distance = distance
 
         return closest_light
+
+    def get_traffic_light_from_prefab(self, api_data: dict) -> ACCTrafficLight:
+        try:
+            points, traffic_light = self.get_next_prefab_traffic_light(api_data)
+
+            truck_x = self.api_data["truckPlacement"]["coordinateX"]
+            truck_z = self.api_data["truckPlacement"]["coordinateZ"]
+            point = points[0] if points else None
+            if point:
+                color = traffic_light.color()
+                vector = [point.x - truck_x, point.z - truck_z]
+                distance = math.sqrt(vector[0] ** 2 + vector[1] ** 2)
+                unit_vector = (
+                    [vector[0] / distance, vector[1] / distance]
+                    if distance != 0
+                    else [0, 0]
+                )
+
+                width = 2.5
+                height = 1
+
+                left_point = [
+                    point.x + unit_vector[0] * width - unit_vector[1] * width / 2,
+                    point.y,
+                    point.z + unit_vector[1] * width + unit_vector[0] * width / 2,
+                ]
+                right_point = [
+                    point.x + unit_vector[0] * width + unit_vector[1] * width / 2,
+                    point.y,
+                    point.z + unit_vector[1] * width - unit_vector[0] * width / 2,
+                ]
+                top_left = [left_point[0], left_point[1] + height, left_point[2]]
+                top_right = [
+                    right_point[0],
+                    right_point[1] + height,
+                    right_point[2],
+                ]
+
+                self.tags.light = {
+                    "distance": round(distance, 1),
+                    "state": traffic_light.state_text(),
+                }
+                self.tags.AR = [
+                    Polygon(
+                        [
+                            Coordinate(left_point[0], left_point[1], left_point[2]),
+                            Coordinate(right_point[0], right_point[1], right_point[2]),
+                            Coordinate(top_right[0], top_right[1], top_right[2]),
+                            Coordinate(top_left[0], top_left[1], top_left[2]),
+                        ],
+                        closed=True,
+                        color=Color(*color, 70),
+                        fill=Color(*color, 30),
+                        fade=Fade(0, 0, 999, 999),
+                    )
+                ]
+
+                return traffic_light
+
+        except Exception:
+            traffic_light = None
+            traceback.print_exc()
+            self.tags.light = {"distance": 0, "state": ""}
+            self.tags.AR = []
+            return traffic_light
 
     def get_next_prefab_traffic_light(
         self, api_data: dict
@@ -919,7 +1050,7 @@ class Plugin(ETS2LAPlugin):
 
                 if forward_distance > 0:
                     # Lateral distance (for filtering out gates too far to the side)
-                    lateral_distance = ( 
+                    lateral_distance = (
                         abs(total_distance**2 - forward_distance**2) ** 0.5
                     )
                     if lateral_distance < 11:  # 2 * 4.5m lanes + 2m margin
@@ -972,7 +1103,7 @@ class Plugin(ETS2LAPlugin):
         return target_speed
 
     def reset(self) -> None:
-        sounds.StopContinuous() 
+        sounds.StopContinuous()
         self.controller.aforward = float(0)
         self.controller.abackward = float(0)
 
@@ -1007,21 +1138,25 @@ class Plugin(ETS2LAPlugin):
             target_accel = min(1, max(-1, target_accel))
             self.tags.acceleration = target_accel
 
+        # if target_accel < 0 and target_accel > -0.05:
+        #     target_accel = 0.0 # coast instead of braking when close to 0
+
         if is_reversing:
             self.controller.drive = True
             time.sleep(1 / 20)
             self.controller.drive = False
             time.sleep(1 / 20)
 
-            self.controller.aforward = float(0.0001)
-            self.controller.abackward = float(0.0001)
+            if self.controller.using_fallback():
+                self.controller.aforward = 0.0001
+                self.controller.abackward = 0.0001
 
             self.state.text = "Detected reverse gear. Please shift to drive."
             return
         elif self.state.text == "Detected reverse gear. Please shift to drive.":
             self.state.text = ""
 
-        if target_accel > 0:
+        if target_accel >= 0:
             if (
                 clutch < 0.1 or speed < 10 / 3.6
             ):  # ignore clutch when low speed (at traffic lights)
@@ -1029,15 +1164,17 @@ class Plugin(ETS2LAPlugin):
             else:  # disable acceleration if clutch is pressed
                 self.controller.aforward = float(0)
 
-            if self.speed > 10 / 3.6 and not self.set_zero:
-                self.controller.abackward = float(0)
-                self.set_zero = True
-            elif not self.set_zero:
-                self.controller.abackward = float(0.0001)
+            if self.controller.using_fallback():
+                if self.speed > 10 / 3.6 and not self.set_zero:
+                    self.controller.abackward = float(0)
+                    self.set_zero = True
+                elif not self.set_zero:
+                    self.controller.abackward = float(0.0001)
         else:
             self.set_zero = False
             self.controller.abackward = float(-target_accel)
-            self.controller.aforward = float(0)
+            if self.controller.using_fallback():
+                self.controller.aforward = float(0)
 
     def apply_pid(self, target_acceleration: float) -> float:
         """Apply PID control to get smooth accelerator/brake inputs based on target acceleration.
@@ -1048,6 +1185,15 @@ class Plugin(ETS2LAPlugin):
         self.add_ar_text("PID Control Debug:")
         current_time = time.time()
         dt = current_time - self.last_time
+
+        # Don't apply PID if clutch is pressed. This blocks the integral term building up
+        # during gear shifts.
+        if self.api_data:
+            clutch = self.api_data["truckFloat"]["userClutch"]
+            if clutch > 0.1:
+                self.add_ar_text(f" - ACC disabled due to clutch input {clutch:.2f}")
+                self.last_time = current_time
+                return self.last_control_output
 
         # Ensure dt is reasonable (first run or long gap between calls)
         if dt > 0.5 or dt <= 0:
@@ -1065,21 +1211,24 @@ class Plugin(ETS2LAPlugin):
             ):  # Don't add more integral if already going full throttle
                 self.accel_errors.append(accel_error * dt)
         else:
-            if len(self.accel_errors) != 0 and self.accel_errors[0] > 0:
-                self.accel_errors = self.accel_errors[1:]
-            self.accel_errors.append(accel_error * dt)
+            # Clear integral errors, but we don't add negative errors
+            # to the list to avoid "winding up" an overshoot of the target acceleration.
+            if len(self.accel_errors) > 0 and self.accel_errors[0] > 0:
+                self.accel_errors.popleft()
 
         # Clear the integral term if we're speeding
         # (dynamically adjust the number to keep at the speedlimit)
         if self.speed > self.speedlimit and len(self.accel_errors) > 5:
             if sum(self.accel_errors) > 0:
                 overshoot = round((self.speed - self.speedlimit) * 3.6)
-                self.accel_errors = self.accel_errors[max(1, overshoot) * 2 :]
+                trim = round(max(1, overshoot) ** 1.5)
+                for i in range(min(trim, len(self.accel_errors))):
+                    self.accel_errors.popleft()
 
         # Clear the integral term if we're under 10 km/h
         # (to prevent overshooting when starting from a stop)
         if self.speed < 10 / 3.6:  # 10 kph -> m/s
-            self.accel_errors = [0]
+            self.accel_errors = deque(maxlen=1000)
 
         # Integral term
         accel_error_sum = sum(self.accel_errors)
@@ -1096,6 +1245,7 @@ class Plugin(ETS2LAPlugin):
         self.add_ar_text(f"  > Accel Error: {accel_error:.2f} m/s²")
         self.add_ar_text(f" - P-Term: {p_term:.2f}")
         self.add_ar_text(f" - I-Term: {i_term:.2f}")
+        self.add_ar_text(f"  > Length: {len(self.accel_errors)}")
         self.add_ar_text(f" - D-Term: {d_term:.2f}")
 
         # Raw control output calculation
@@ -1103,10 +1253,12 @@ class Plugin(ETS2LAPlugin):
 
         self.add_ar_text(f" - Raw Control Output: {raw_control:.2f}")
 
-        # Smoothing
+        # Smoothing (dynamic 0 -> 0.5, 50 -> 1)
+        dynamic_smoothing_factor = min(max(self.speed * 3.6 / (50), 0.5), 1)
+        smoothing = self.output_smoothing_factor * dynamic_smoothing_factor
         control_output = (
-            1 - self.output_smoothing_factor
-        ) * self.last_control_output + self.output_smoothing_factor * raw_control
+            1 - smoothing
+        ) * self.last_control_output + smoothing * raw_control
         control_output = max(min(control_output, 1.0), -1.0)
 
         self.last_accel_error = accel_error
@@ -1148,7 +1300,7 @@ class Plugin(ETS2LAPlugin):
         self.map_points = points
 
         if not self.enabled:
-            self.accel_errors = []
+            self.accel_errors = deque(maxlen=1000)
             self.tags.vehicle_highlights = []
             self.tags.vehicle_in_front_distance = None
             self.tags.AR = []
@@ -1156,7 +1308,6 @@ class Plugin(ETS2LAPlugin):
             return
 
         self.api_data = self.api.run()
-
         if self.api_data["pause"]:
             self.reset()
             return
@@ -1164,8 +1315,8 @@ class Plugin(ETS2LAPlugin):
         if self.api_data["truckFloat"]["speedLimit"] == 0:
             self.api_data["truckFloat"]["speedLimit"] = self.overwrite_speed / 3.6
 
-        self.speedlimit = self.get_target_speed(self.api_data)
         self.speed = self.api_data["truckFloat"]["speed"]
+        self.speedlimit = self.get_target_speed(self.api_data)
 
         acceleration_x = self.api_data["truckVector"]["accelerationX"]
         acceleration_y = self.api_data["truckVector"]["accelerationY"]
@@ -1178,104 +1329,54 @@ class Plugin(ETS2LAPlugin):
 
         self.acceleration.smooth(total * self.sign)
 
-        try:
-            in_front = self.get_vehicle_in_front(self.api_data)
-        except Exception:
-            in_front = None
-
-        if not in_front:
-            self.tags.vehicle_in_front_distance = None
-            self.tags.vehicle_highlights = []
-
-        tl_mode = settings.traffic_light_mode
-
-        if tl_mode == "Legacy":
+        if self.last_object_update + 1 / 15 < time.perf_counter():
             try:
-                traffic_light = self.get_traffic_light_in_front(self.api_data)
+                self.vehicle_in_front = self.get_vehicle_in_front(self.api_data)
             except Exception:
-                traffic_light = None
+                logging.exception("Error getting vehicle in front")
+                self.vehicle_in_front = None
 
-        else:
-            try:
-                points, traffic_light = self.get_next_prefab_traffic_light(
-                    self.api_data
-                )
+            if not self.vehicle_in_front:
+                self.tags.vehicle_in_front_distance = None
+                self.tags.vehicle_highlights = []
 
-                truck_x = self.api_data["truckPlacement"]["coordinateX"]
-                truck_z = self.api_data["truckPlacement"]["coordinateZ"]
-                point = points[0] if points else None
-                if point:
-                    color = traffic_light.color()
-                    vector = [point.x - truck_x, point.z - truck_z]
-                    distance = math.sqrt(vector[0] ** 2 + vector[1] ** 2)
-                    unit_vector = (
-                        [vector[0] / distance, vector[1] / distance]
-                        if distance != 0
-                        else [0, 0]
+            tl_mode = settings.traffic_light_mode
+
+            if tl_mode == "Legacy":
+                try:
+                    self.traffic_light_in_front = self.get_traffic_light_in_front(
+                        self.api_data
                     )
+                except Exception:
+                    self.traffic_light_in_front = None
 
-                    width = 2.5
-                    height = 1
+            else:
+                try:
+                    self.traffic_light_in_front = self.get_traffic_light_from_prefab(
+                        self.api_data
+                    )
+                except Exception:
+                    self.traffic_light_in_front = None
 
-                    left_point = [
-                        point.x + unit_vector[0] * width - unit_vector[1] * width / 2,
-                        point.y,
-                        point.z + unit_vector[1] * width + unit_vector[0] * width / 2,
-                    ]
-                    right_point = [
-                        point.x + unit_vector[0] * width + unit_vector[1] * width / 2,
-                        point.y,
-                        point.z + unit_vector[1] * width - unit_vector[0] * width / 2,
-                    ]
-                    top_left = [left_point[0], left_point[1] + height, left_point[2]]
-                    top_right = [
-                        right_point[0],
-                        right_point[1] + height,
-                        right_point[2],
-                    ]
-
-                    self.tags.light = {
-                        "distance": round(distance, 1),
-                        "state": traffic_light.state_text(),
-                    }
-                    self.tags.AR = [
-                        Polygon(
-                            [
-                                Coordinate(left_point[0], left_point[1], left_point[2]),
-                                Coordinate(
-                                    right_point[0], right_point[1], right_point[2]
-                                ),
-                                Coordinate(top_right[0], top_right[1], top_right[2]),
-                                Coordinate(top_left[0], top_left[1], top_left[2]),
-                            ],
-                            closed=True,
-                            color=Color(*color, 70),
-                            fill=Color(*color, 30),
-                            fade=Fade(0, 0, 999, 999),
-                        )
-                    ]
-
+            try:
+                self.gate_in_front = self.get_gate_in_front(self.api_data)
             except Exception:
-                traffic_light = None
-                traceback.print_exc()
-                self.tags.light = {"distance": 0, "state": ""}
-                self.tags.AR = []
+                self.gate_in_front = None
 
-        try:
-            gate = self.get_gate_in_front(self.api_data)
-        except Exception:
-            logging.exception("Error in gate detection")
-            gate = None
+            stop_in_dict = self.tags.stop_in
+            self.stop_in = 999
+            if stop_in_dict:
+                for value in stop_in_dict.values():
+                    if isinstance(value, (int, float)) and value > 0:
+                        self.stop_in = min(self.stop_in, value)
 
-        stop_in_dict = self.tags.stop_in
-        stop_in = 999
-        if stop_in_dict:
-            for value in stop_in_dict.values():
-                if isinstance(value, (int, float)) and value > 0:
-                    stop_in = min(stop_in, value)
+            self.last_object_update = time.perf_counter()
 
         target_acceleration = self.calculate_target_acceleration(
-            in_front, traffic_light, gate, stop_in
+            self.vehicle_in_front,
+            self.traffic_light_in_front,
+            self.gate_in_front,
+            self.stop_in,
         )
         target_throttle = self.apply_pid(target_acceleration)
         self.set_accel_brake(target_throttle)
@@ -1284,7 +1385,6 @@ class Plugin(ETS2LAPlugin):
         self.tags.acc_target = target_acceleration
 
         # self.state.text = "Integral length: " + str(len(self.accel_errors)) + "\nValue: " + str(round(sum(self.accel_errors), 2))
-
         if settings.debug:
             self.tags.AR = self.ar_data
             self.ar_data = []

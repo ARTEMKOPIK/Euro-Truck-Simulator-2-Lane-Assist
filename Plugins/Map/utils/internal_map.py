@@ -1,5 +1,6 @@
 import Plugins.Map.utils.prefab_helpers as prefab_helpers
 import Plugins.Map.utils.road_helpers as road_helpers
+from Plugins.Map.settings import settings
 import Plugins.Map.data as data
 import numpy as np
 import subprocess
@@ -7,10 +8,8 @@ import math
 import cv2
 
 # Change These
-DRAW_DETAILED_ROADS = True
-
-WINDOW_WIDTH = 1000
-WINDOW_HEIGHT = 1000
+WINDOW_WIDTH = int(1000 * settings.IntnernalVisualizationWindowScale)
+WINDOW_HEIGHT = int(1000 * settings.IntnernalVisualizationWindowScale)
 
 LINE_THICKNESS = 1
 FONT_SIZE = 0.5
@@ -288,7 +287,7 @@ def DrawRoads(sector_change: bool) -> None:
     for road in data.current_sector_roads:
         if data.heavy_calculations_this_frame >= data.allowed_heavy_calculations:
             break
-        if not DRAW_DETAILED_ROADS:
+        if not settings.InternalVisualizationPerformance:
             __ = road.points
         else:
             for lane in road.lanes:
@@ -314,21 +313,22 @@ def DrawRoads(sector_change: bool) -> None:
         road_highlighted = (
             HIGHLIGHTED_ROAD is not None and HIGHLIGHTED_ROAD == road.road_look.name
         )
-        if not DRAW_DETAILED_ROADS:
-            poly_points = [
-                ToLocalSectorCoordinates((point.x), (point.z), SCALING_FACTOR)
-                for point in lane.points
-            ]
-            poly_points = [(round(point[0]), round(point[1])) for point in poly_points]
-            poly_points = np.array(poly_points, np.int32)
-            cv2.polylines(
-                road_image,
-                [poly_points],
-                isClosed=False,
-                color=(100, 100, 100),
-                thickness=LINE_THICKNESS,
-                lineType=cv2.LINE_AA,
-            )
+        if settings.InternalVisualizationPerformance:
+            for lane in road.lanes:
+                poly_points = [
+                    ToLocalSectorCoordinates((point.x), (point.z), SCALING_FACTOR)
+                    for point in lane.points
+                ]
+                poly_points = [(round(point[0]), round(point[1])) for point in poly_points]
+                poly_points = np.array(poly_points, np.int32)
+                cv2.polylines(
+                    road_image,
+                    [poly_points],
+                    isClosed=False,
+                    color=(100, 100, 100),
+                    thickness=LINE_THICKNESS,
+                    lineType=cv2.LINE_AA,
+                )
         else:
             for lane in road.lanes:
                 if road_highlighted:
